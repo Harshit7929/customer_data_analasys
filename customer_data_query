@@ -1,0 +1,315 @@
+SELECT VERSION();
+/* ==========================================================
+   STEP 0: CREATE & USE DATABASE
+   ========================================================== */
+CREATE DATABASE IF NOT EXISTS xeno;
+USE xeno;
+
+
+/* ==========================================================
+   STEP 1: CREATE STAGING TABLE (RAW LOAD; VALIDATION LATER)
+   ========================================================== */
+DROP TABLE IF EXISTS customers_staging;
+
+CREATE TABLE customers_staging (
+    customer_id   VARCHAR(50),
+    full_name     VARCHAR(255),
+    email         VARCHAR(255),
+    phone         VARCHAR(50),
+    city          VARCHAR(100),
+    signup_date   VARCHAR(50)   -- raw DD-MM-YYYY
+);
+
+
+/* ==========================================================
+   STEP 2: LOAD RAW CSV INTO STAGING (NO VALIDATION HERE)
+   ========================================================== */
+LOAD DATA LOCAL INFILE 'C:/Users/HP/OneDrive/Desktop/xeno/customer_data.csv'
+INTO TABLE customers_staging
+FIELDS TERMINATED BY ','
+OPTIONALLY ENCLOSED BY '"'
+LINES TERMINATED BY '\n'
+IGNORE 1 ROWS;
+
+
+/* ==========================================================
+   STEP 3: QUICK VALIDATION CHECKS ON STAGING
+   ========================================================== */
+
+-- Missing values check
+SELECT 
+  SUM(customer_id IS NULL OR customer_id = '') AS missing_customer_id,
+  SUM(full_name    IS NULL OR full_name    = '') AS missing_full_name,
+  SUM(email        IS NULL OR email        = '') AS missing_email,
+  SUM(phone        IS NULL OR phone        = '') AS missing_phone,
+  SUM(city         IS NULL OR city         = '') AS missing_city,
+  SUM(signup_date  IS NULL OR signup_date  = '') AS missing_signup_date
+FROM customers_staging;
+
+-- Duplicate IDs check
+SELECT customer_id, COUNT(*) AS cnt
+FROM customers_staging
+GROUP BY customer_id
+HAVING COUNT(*) > 1;
+
+-- Invalid email format check
+SELECT *
+FROM customers_staging
+WHERE email NOT LIKE '%_@_%._%';
+
+
+/* ==========================================================
+   STEP 4: CREATE FINAL CLEAN TABLE
+   ========================================================== */
+DROP TABLE IF EXISTS customers;
+
+CREATE TABLE customers (
+  customer_id  VARCHAR(50)  PRIMARY KEY,
+  full_name    VARCHAR(255),
+  email        VARCHAR(255),
+  phone        VARCHAR(50),
+  city         VARCHAR(100),
+  signup_date  DATE
+);
+
+
+/* ==========================================================
+   STEP 5: PROPER CASE FUNCTION (Improved for Names & Cities)
+   ========================================================== */
+DROP FUNCTION IF EXISTS ProperCaseWords;
+DELIMITER $$
+
+CREATE FUNCTION ProperCaseWords(str VARCHAR(255))
+RETURNS VARCHAR(255)
+DETERMINISTIC
+BEGIN
+    DECLARE cleaned VARCHAR(255);
+
+    -- Trim + remove extra spaces
+    SET cleaned = REGEXP_REPLACE(TRIM(str), '\\s+', ' ');
+
+    -- Convert entire string to lower
+    SET cleaned = LOWER(cleaned);
+
+    -- Capitalize first letter
+    SET cleaned = CONCAT(UPPER(LEFT(cleaned, 1)), SUBSTRING(cleaned, 2));
+
+    -- Capitalize first letter after every space
+    SET cleaned = REGEXP_REPLACE(cleaned, ' ([a-z])',
+                     CONCAT(' ', UPPER(SUBSTRING(cleaned, REGEXP_INSTR(cleaned, ' ([a-z])') + 1, 1))));
+
+    RETURN cleaned;
+END$$
+DELIMITER ;
+
+
+/* ==========================================================
+   STEP 6: CLEAN + STANDARDIZE + INSERT INTO FINAL TABLE
+   (Prevents duplicate key errors)
+   ========================================================== */
+SET SQL_SAFE_UPDATES = 0;
+DELETE FROM customers;
+SET SQL_SAFE_UPDATES = 1;
+
+INSERT INTO customers (customer_id, full_name, email, phone, city, signup_date)
+SELECT DISTINCT
+  TRIM(customer_id)                                           AS customer_id,
+  ProperCaseWords(full_name)                                  AS full_name,
+  LOWER(TRIM(email))                                          AS email,
+  TRIM(phone)                                                 AS phone,
+  ProperCaseWords(city)                                       AS city,
+  STR_TO_DATE(TRIM(signup_date), '%d-%m-%Y')                  AS signup_date
+FROM customers_staging
+WHERE customer_id IS NOT NULL
+  AND customer_id <> ''
+  AND email LIKE '%_@_%._%'
+  AND STR_TO_DATE(TRIM(signup_date), '%d-%m-%Y') IS NOT NULL;
+
+
+/* ==========================================================
+   STEP 7: POST-IMPORT VERIFICATION
+   ========================================================== */
+DESCRIBE customers;
+SELECT COUNT(*) AS total_records FROM customers;
+SELECT * FROM customers LIMIT 10;
+
+Describe vip_customers;
+Describe orders;
+
+
+/* ==========================================================
+   STEP 8: ENRICHMENT (City fix, Gmail flag, First name, Month)
+   ========================================================== */
+SET SQL_SAFE_UPDATES = 0;
+
+-- Fix city names (if any remained incorrect)
+UPDATE customers
+SET city = ProperCaseWords(city)
+WHERE customer_id IS NOT NULL;
+
+-- Add enrichment columns
+ALTER TABLE customers ADD COLUMN is_gmail VARCHAR(3);
+ALTER TABLE customers ADD COLUMN first_name VARCHAR(100);
+ALTER TABLE customers ADD COLUMN signup_month VARCHAR(20);
+
+-- Mark Gmail users
+UPDATE customers
+SET is_gmail = CASE 
+  WHEN LOWER(SUBSTRING_INDEX(email, '@', -1)) = 'gmail.com' THEN 'Yes'
+  ELSE 'No'
+END
+WHERE customer_id IS NOT NULL;
+
+-- Extract first name & Proper Case it
+UPDATE customers
+SET first_name = ProperCaseWords(SUBSTRING_INDEX(full_name, ' ', 1))
+WHERE customer_id IS NOT NULL;
+
+-- Extract month name
+UPDATE customers
+SET signup_month = MONTHNAME(signup_date)
+WHERE customer_id IS NOT NULL;
+
+SET SQL_SAFE_UPDATES = 1;
+
+/* ==========================================================
+   STEP 9: REQUIRED/USEFUL ANALYTICS QUERIES
+   ========================================================== */
+
+-- 9.1 Customers from Delhi
+SELECT * FROM customers WHERE city = 'Delhi';
+
+
+-- 9.2 Signups in last 30 days (relative to today)
+SELECT COUNT(*) AS signups_last_30_days
+FROM customers
+WHERE signup_date BETWEEN DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND CURDATE();
+
+-- 9.3 Unique cities
+SELECT DISTINCT city FROM customers ORDER BY city;
+
+-- 9.4 Top 3 cities by signups
+SELECT city, COUNT(*) AS total_signups
+FROM customers
+GROUP BY city
+ORDER BY total_signups DESC
+LIMIT 3;
+
+
+-- 9.5 Find customers who have never placed an order
+-- (Assuming orders table exists: orders(customer_id, order_id, amount))
+SELECT c.*
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+WHERE o.customer_id IS NULL;
+
+/* ==========================================================
+   STEP 10: VIP CUSTOMERS (recent signups + key cities)
+   ========================================================== */
+DROP TABLE IF EXISTS vip_customers;
+
+CREATE TABLE vip_customers AS
+SELECT *
+FROM customers
+WHERE city IN ('Delhi','Mumbai','Bangalore')
+  AND signup_date BETWEEN DATE_SUB('2025-04-16', INTERVAL 60 DAY)
+                      AND '2025-04-16';
+
+SELECT COUNT(*) AS vip_count FROM vip_customers;
+SELECT * FROM vip_customers LIMIT 5;
+
+SELECT signup_day, gmail_signups
+FROM (
+    SELECT 
+        DAYNAME(signup_date) AS signup_day,
+        COUNT(*) AS gmail_signups
+    FROM customers
+    WHERE LOWER(SUBSTRING_INDEX(email, '@', -1)) = 'gmail.com'
+    GROUP BY DAYNAME(signup_date)
+) AS t
+ORDER BY FIELD(signup_day, 
+        'Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday');
+
+
+
+
+
+/* ==========================================================
+   STEP 11: MORE ANALYTICS
+   ========================================================== */
+
+SELECT DATE_FORMAT(signup_date, '%Y-%m') AS month, COUNT(*) AS signups
+FROM customers
+WHERE signup_date >= DATE_SUB('2025-04-16', INTERVAL 6 MONTH)
+GROUP BY month
+ORDER BY month;
+
+
+-- 11.2 Cities with > 20 customers
+SELECT city, COUNT(*) AS total_customers
+FROM customers
+GROUP BY city
+HAVING total_customers > 20
+ORDER BY total_customers DESC;
+
+-- 11.3 Date with the highest number of signups
+SELECT signup_date, COUNT(*) AS total_signups
+FROM customers
+GROUP BY signup_date
+ORDER BY total_signups DESC
+LIMIT 1;
+
+/* ==========================================================
+   11.4 Add signup_day column + find busiest signup day
+   ========================================================== */
+
+SET @col := (
+    SELECT COUNT(*)
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE table_name = 'customers'
+      AND table_schema = DATABASE()
+      AND column_name = 'signup_day'
+);
+SET @sql := IF(@col = 1,
+    'ALTER TABLE customers DROP COLUMN signup_day;',
+    'SELECT "signup_day column not found" AS msg;'
+);
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+ALTER TABLE customers ADD COLUMN signup_day VARCHAR(15);
+SET SQL_SAFE_UPDATES = 0;
+UPDATE customers
+SET signup_day = DAYNAME(signup_date)
+WHERE customer_id IS NOT NULL;
+SET SQL_SAFE_UPDATES = 1;
+SELECT signup_day, COUNT(*) AS total_signups
+FROM customers
+GROUP BY signup_day
+ORDER BY total_signups DESC
+LIMIT 1;
+
+
+
+
+-- Final structure & quick preview
+DESCRIBE customers;
+SELECT customer_id, full_name, first_name, email, is_gmail, city, signup_month, signup_day
+FROM customers
+LIMIT 10;
+SELECT COUNT(*) AS total_customers     FROM customers;
+SELECT COUNT(*) AS total_vip_customers FROM vip_customers;
+
+
+-- /* Creating orders table for testing */
+-- CREATE TABLE orders (
+--     order_id INT AUTO_INCREMENT PRIMARY KEY,
+--     customer_id VARCHAR(50),
+--     amount DECIMAL(10,2),
+--     FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+-- );
+
+-- INSERT INTO orders (customer_id, amount) VALUES
+-- ('250616', 1200.50),
+-- ('267289', 899.00),
+-- ('451453', 1500.00);
